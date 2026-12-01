@@ -22,7 +22,9 @@ When the FPGA runs in **VIDEO** mode (`img_mode == 1`), a single camera exposure
 and a masked/stripe write. Both share the same `timestamp_seconds` and `timestamp_subseconds`, so
 `CAMERA_TIME` is **not unique**.
 
-Duplicate time coordinates break standard NetCDF indexing and complicate downstream analysis.
+Duplicate time coordinates break standard NetCDF indexing and complicate downstream analysis. A
+camera calibration event run raises on them, so the six VIDEO calibration ObsIDs (CT and RAPS
+video) write no product until this is resolved ([overview.md](overview.md#calibration-events)).
 See [Images per timestamp](wfov_fsw_header_reference.md#images-per-timestamp) and
 [Separating duplicate-timestamp pairs](wfov_fsw_header_reference.md#separating-duplicate-timestamp-pairs).
 

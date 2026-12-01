@@ -37,6 +37,39 @@ granule misses are written as NaN, and a warning gives their count for each vari
 global attribute `Geolocation_Mode` names the mode: `production`, `jpss_only` or
 `use_geo_false`.
 
+### Calibration events
+
+A manifest holding a camera calibration event's TRIMMED NOM-HK product runs that one event
+instead of a day. The product is a placeholder until the camera CAL product is defined
+(LIBSDC-946): the event's frames as standard L1B content, plus the TRIMMED file's NOM-HK
+variables unchanged on their own `PACKET` dimension, written under the ObsID's CAL product ID.
+
+| Input                    | Notes                                                                    |
+| ------------------------ | ------------------------------------------------------------------------ |
+| TRIMMED NOM-HK           | Exactly one, for a camera calibration ObsID                              |
+| `WFOV-SCI-DECODED`       | Exactly one daily file                                                   |
+| SPICE kernels            | As for a daily run                                                       |
+| `processing_step_id` key | In `configuration`; must name the TRIMMED product's `cal-combine-*` step |
+
+The event's frames are those whose `CAMERA_TIME` lies between the first and last
+`PACKET_ICIE_TIME` of the TRIMMED file, inclusive. This assumes NOM-HK packet time and
+`CAMERA_TIME` share a clock, which is not yet confirmed on orbit. The product's filename
+times come from `CAMERA_TIME`, and its `input_files` attribute names every manifest file.
+
+The run raises `ValueError`, writing nothing, when:
+
+- the manifest holds more than one calibration event product, a radiometer TRIMMED product, or
+  not exactly one `WFOV-SCI-DECODED` file;
+- `processing_step_id` is missing or names another step, or names a camera calibration step on
+  a manifest with no TRIMMED product;
+- the event window is not inside the `WFOV-SCI-DECODED` file's day window (its day with ten
+  minutes either side), so the frames would span two daily files;
+- no frame lies in the window;
+- the event's frames repeat a `CAMERA_TIME`, as every VIDEO-mode event does (section 1 of
+  [roadmap.md](roadmap.md)).
+
+A CAL product in the manifest raises `KeyError`.
+
 ---
 
 ## L1A inputs
