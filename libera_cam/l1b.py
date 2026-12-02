@@ -10,13 +10,18 @@ from datetime import datetime
 from pathlib import Path
 
 import dask
+import numpy as np
 import xarray as xr
 from cloudpathlib import AnyPath, S3Path
 from dask.distributed import Client
-from libera_utils import Manifest
+from libera_utils import Manifest, obsids
 from libera_utils.constants import DataProductIdentifier
 from libera_utils.io.filenaming import LiberaDataProductFilename
 from libera_utils.io.netcdf import write_libera_data_product
+from libera_utils.io.product_definition import LiberaDataProductDefinition
+from libera_utils.l1a.day_window import day_bounds
+from libera_utils.l1a.nom_hk_trim import get_trimmed_nom_hk_product_definition
+from libera_utils.obsids import ObsIdKind, ObsIdSpec
 
 from libera_cam.camera import convert_dn_to_radiance
 from libera_cam.config import product_config_path
@@ -62,6 +67,201 @@ def _require_spice_inputs(
         raise ValueError(f"Input manifest missing required SPICE data products: {labels}")
 
 
+def _calibration_event(input_manifest: Manifest) -> tuple[ObsIdSpec, str, str] | None:
+    """Identify a camera calibration event manifest from its filenames, before any file is opened.
+
+    A manifest holding a TRIMMED NOM-HK product is a camera calibration event. Its
+    ``configuration["processing_step_id"]`` must name that TRIMMED product's combiner step: on a
+    shared step function it is the only signal of which step the image runs.
+
+    Parameters
+    ----------
+    input_manifest : Manifest
+        The input manifest. Only its ``.nc`` filenames and its configuration are read.
+
+    Returns
+    -------
+    tuple of (ObsIdSpec, str, str) or None
+        The event's ObsID, the TRIMMED filename and the WFOV-SCI-DECODED filename, as listed in the
+        manifest; None for a manifest with no calibration event product, which is a daily L1B run.
+
+    Raises
+    ------
+    ValueError
+        If the manifest holds more than one calibration event product, a radiometer TRIMMED product,
+        a ``processing_step_id`` other than the TRIMMED product's combiner step, or not exactly one
+        WFOV-SCI-DECODED file; or if it holds no TRIMMED product but its ``processing_step_id`` names
+        a camera calibration step.
+    KeyError
+        If the calibration event product is a CAL product rather than a TRIMMED one.
+    """
+    # TODO[LIBSDC-953]: read a typed Manifest.processing_step_id once libera_utils provides one.
+    step_id = input_manifest.configuration.get("processing_step_id")
+    event_files: list[tuple[str, DataProductIdentifier]] = []
+    wfov_files: list[str] = []
+    for filename in input_manifest.files:
+        if not filename.endswith(".nc"):
+            continue
+        product_id = LiberaDataProductFilename.from_file_path(filename).data_product_id
+        if obsids.is_calibration_event_product(product_id):
+            event_files.append((filename, product_id))
+        elif product_id is DataProductIdentifier.l1a_icie_wfov_sci_decoded:
+            wfov_files.append(filename)
+
+    if not event_files:
+        camera_steps = {
+            obsids.get_combiner_step(spec.trimmed_product).value
+            for spec in obsids.iter_trim_eligible()
+            if spec.kind is ObsIdKind.CAM_CAL
+        }
+        if step_id in camera_steps:
+            raise ValueError(
+                f"configuration['processing_step_id'] is the camera calibration step {step_id!r}, "
+                "but the manifest holds no TRIMMED NOM-HK product"
+            )
+        return None
+
+    if len(event_files) > 1:
+        raise ValueError(
+            f"Input manifest holds {len(event_files)} calibration event products; a calibration run takes "
+            f"exactly one TRIMMED NOM-HK product: {[name for name, _ in event_files]}"
+        )
+    trimmed_filename, trimmed_product = event_files[0]
+    spec = obsids.get_trimmed_obsid_spec(trimmed_product)
+    if spec.kind is not ObsIdKind.CAM_CAL:
+        raise ValueError(
+            f"{trimmed_product.value} belongs to {spec.kind} ObsID {spec.obsid}; libera_cam processes camera "
+            "calibration events only"
+        )
+    expected_step = obsids.get_combiner_step(trimmed_product).value
+    if step_id != expected_step:
+        raise ValueError(
+            f"configuration['processing_step_id'] is {step_id!r}; the TRIMMED product {trimmed_product.value} "
+            f"runs on {expected_step!r}"
+        )
+    if len(wfov_files) != 1:
+        raise ValueError(
+            f"A camera calibration run takes exactly one WFOV-SCI-DECODED file; the manifest holds "
+            f"{len(wfov_files)}: {wfov_files}"
+        )
+    return spec, trimmed_filename, wfov_files[0]
+
+
+def _event_window(trimmed: xr.Dataset, wfov_filename: str) -> tuple[np.datetime64, np.datetime64]:
+    """Return the calibration event's time window, checked against the WFOV-SCI file's day window.
+
+    Parameters
+    ----------
+    trimmed : xr.Dataset
+        The event's TRIMMED NOM-HK dataset.
+    wfov_filename : str
+        The WFOV-SCI-DECODED filename the event's frames are read from.
+
+    Returns
+    -------
+    tuple of numpy.datetime64
+        The first and last ``PACKET_ICIE_TIME`` of the TRIMMED dataset, UTC, at full precision.
+
+    Raises
+    ------
+    ValueError
+        If the window is not inside the WFOV-SCI file's day window (its applicable day with
+        ``DAY_BUFFER`` either side): the event's frames would span two daily files.
+    """
+    packet_times = trimmed["PACKET_ICIE_TIME"].values
+    start, end = packet_times.min(), packet_times.max()
+    day = LiberaDataProductFilename.from_file_path(wfov_filename).applicable_date
+    bounds = day_bounds(day)
+    # The data axes are datetime64 without a timezone; the bounds are UTC by construction.
+    window_start = np.datetime64(bounds.window_start.replace(tzinfo=None), "ns")
+    window_end = np.datetime64(bounds.window_end.replace(tzinfo=None), "ns")
+    if start < window_start or end > window_end:
+        raise ValueError(
+            f"Calibration event window {start} to {end} is not inside the day window {window_start} to "
+            f"{window_end} of the {day} WFOV-SCI-DECODED file; events spanning two daily files are not supported"
+        )
+    return start, end
+
+
+def _select_event_frames(cam_dataset: xr.Dataset, event_window: tuple[np.datetime64, np.datetime64]) -> xr.Dataset:
+    """Keep the frames whose ``camera_time`` lies in the event window, inclusive.
+
+    Selecting after :func:`read_l1a_cam_data` keeps each frame's ``l1a_row``, the row of the L1A file
+    the geolocation workers read.
+
+    Parameters
+    ----------
+    cam_dataset : xr.Dataset
+        The working camera dataset from :func:`read_l1a_cam_data`.
+    event_window : tuple of numpy.datetime64
+        First and last time of the event, UTC.
+
+    Returns
+    -------
+    xr.Dataset
+        The event's frames.
+
+    Raises
+    ------
+    ValueError
+        If no frame lies in the window, or the event's frames repeat a ``camera_time`` (VIDEO mode
+        downlinks two images per exposure with the same time).
+    """
+    start, end = event_window
+    if "camera_time" in cam_dataset.coords:
+        times = cam_dataset["camera_time"].values
+    else:
+        times = np.array([], dtype="datetime64[ns]")
+    in_window = (times >= start) & (times <= end)
+    if not in_window.any():
+        raise ValueError(
+            f"No camera frame has CAMERA_TIME in the calibration event window {start} to {end} "
+            f"({times.size} frames in the WFOV-SCI-DECODED file)"
+        )
+    event = cam_dataset.isel(camera_time=np.flatnonzero(in_window))
+
+    # TODO[LIBSDC-707]: VIDEO-mode frames share a CAMERA_TIME until time is made a unique identifier.
+    event_times, counts = np.unique(event["camera_time"].values, return_counts=True)
+    duplicates = event_times[counts > 1]
+    if duplicates.size:
+        raise ValueError(
+            f"Calibration event frames repeat CAMERA_TIME {[str(t) for t in duplicates]}; VIDEO-mode events "
+            "are not supported"
+        )
+    logger.info(
+        "Selected %d frames for the calibration event, CAMERA_TIME %s to %s",
+        event.sizes["camera_time"],
+        event_times[0],
+        event_times[-1],
+    )
+    return event
+
+
+def _calibration_event_product_definition(spec: ObsIdSpec) -> LiberaDataProductDefinition:
+    """Build the product definition of a camera calibration event's CAL product.
+
+    The definition holds the L1B CAM coordinates and variables and the NOM-HK L1A ones, with the
+    attributes of both and ``ProductID`` set to the ObsID's CAL product.
+
+    Raises
+    ------
+    ValueError
+        If the two definitions share a coordinate or variable name.
+    """
+    cam = LiberaDataProductDefinition.from_yaml(product_config_path)
+    nom_hk = get_trimmed_nom_hk_product_definition(spec.trimmed_product)
+    shared = (cam.coordinates.keys() | cam.variables.keys()) & (nom_hk.coordinates.keys() | nom_hk.variables.keys())
+    if shared:
+        raise ValueError(f"The L1B CAM and NOM-HK product definitions share names: {sorted(shared)}")
+    return cam.model_copy(
+        update={
+            "coordinates": {**cam.coordinates, **nom_hk.coordinates},
+            "variables": {**cam.variables, **nom_hk.variables},
+            "attributes": {**nom_hk.attributes, **cam.attributes, "ProductID": spec.cal_product.value},
+        }
+    )
+
+
 def _manifest_geo_flags(input_manifest: Manifest) -> tuple[bool, bool]:
     """Return ``(use_geo, jpss_only)`` from manifest configuration."""
     cfg = input_manifest.configuration
@@ -93,6 +293,14 @@ def algorithm(parsed_cli_args: argparse.Namespace) -> AnyPath:
     JPSS-only SPICE geolocation (per-pixel vectors with ``LIBERA_BASE`` reference
     frame, the ``Azimuth_Motor_Position_SPICE`` variables 0 degrees) and cannot be combined with
     ``use_geo: false``.
+
+    A manifest holding a TRIMMED NOM-HK product runs one camera calibration event: its
+    ``configuration.processing_step_id`` must name the TRIMMED product's combiner step. The frames
+    whose ``CAMERA_TIME`` lies between the first and last ``PACKET_ICIE_TIME`` of the TRIMMED file
+    are processed as L1B and written under the ObsID's CAL product, with every TRIMMED NOM-HK
+    variable unchanged and ``input_files`` naming every manifest file. The run raises on a
+    radiometer or CAL product, a wrong step, not exactly one WFOV-SCI-DECODED file, an event
+    outside that file's day window, no frames in the window, or a repeated ``CAMERA_TIME``.
     """
     dask_scheduler = os.getenv("DASK_SCHEDULER", "synchronous")
     if dask_scheduler not in _ALLOWED_DASK_SCHEDULERS:
@@ -150,10 +358,23 @@ def algorithm(parsed_cli_args: argparse.Namespace) -> AnyPath:
             logger.info("use_geo is false: placeholder geolocation will be used.")
         if jpss_only_mode:
             logger.info("jpss_only mode detected: LIBERA_BASE per-pixel geolocation will be used.")
+        calibration_event = _calibration_event(input_manifest)
 
         # Step 2: Read and store ALL input data from manifest files
         logger.info("Step 2: Reading all input data from manifest files")
         l1a_data, dynamic_kernel_sources = read_all_input_data(input_manifest)
+        event_window = None
+        if calibration_event is not None:
+            spec, trimmed_filename, wfov_filename = calibration_event
+            trimmed = l1a_data[trimmed_filename]
+            event_window = _event_window(trimmed, wfov_filename)
+            logger.info(
+                "Calibration event: ObsID %d, %s to %s, window %s to %s",
+                spec.obsid,
+                spec.trimmed_product.value,
+                spec.cal_product.value,
+                *event_window,
+            )
 
         # Step 3: Calculate science data variables (YOUR SCIENCE GOES HERE)
         logger.info("Step 3: Calculating science data variables")
@@ -162,6 +383,7 @@ def algorithm(parsed_cli_args: argparse.Namespace) -> AnyPath:
             dynamic_kernel_sources,
             use_geo=use_geo,
             jpss_only_mode=jpss_only_mode,
+            event_window=event_window,
         )
 
         # Steps 4: Store data with metadata and write to output folder
@@ -170,7 +392,21 @@ def algorithm(parsed_cli_args: argparse.Namespace) -> AnyPath:
         # per-pixel variables' chunks and the client process stores them; otherwise HDF5 compresses as it writes.
         start = datetime.now()
         packaged_data = package_l1b_product(processed_data)
-        output_files = write_data_product(packaged_data, dropbox_path, compress_on_workers=client is not None)
+        if calibration_event is None:
+            product_definition = LiberaDataProductDefinition.from_yaml(product_config_path)
+        else:
+            trimmed = trimmed.load()
+            for name in trimmed.variables:
+                trimmed[name].encoding = {}
+            packaged_data = xr.merge([packaged_data, trimmed], combine_attrs="override")
+            packaged_data.attrs["input_files"] = [AnyPath(filename).name for filename in input_manifest.files]
+            product_definition = _calibration_event_product_definition(spec)
+        output_files = write_data_product(
+            packaged_data,
+            dropbox_path,
+            compress_on_workers=client is not None,
+            product_definition=product_definition,
+        )
         end = datetime.now()
         logger.info(f"Wrote data product in {(end - start).total_seconds()} seconds")
 
@@ -329,6 +565,8 @@ def process_l1a_to_l1b(
     dynamic_kernel_sources: Sequence[str | Path | S3Path],
     use_geo: bool = True,
     jpss_only_mode: bool = False,
+    *,
+    event_window: tuple[np.datetime64, np.datetime64] | None = None,
 ) -> xr.Dataset:
     """
     Process L1A camera data and SPICE Kernels to L1B product.
@@ -365,6 +603,9 @@ def process_l1a_to_l1b(
         When True, uses per-pixel geolocation with ``LIBERA_BASE`` (zero-azimuth
         approximation) and sets the ``Azimuth_Motor_Position_SPICE`` variables to 0 degrees.
         Requires ``use_geo`` True and JPSS-only SPICE kernels in the manifest.
+    event_window : tuple of numpy.datetime64, optional
+        First and last time of a calibration event, UTC. When set, only the frames whose
+        ``camera_time`` lies in the window, inclusive, are processed.
 
     Returns
     -------
@@ -379,7 +620,8 @@ def process_l1a_to_l1b(
         If required input datasets (camera or housekeeping data) are not found,
         SPICE kernel sources are missing when ``use_geo`` is True, or the kernels do
         not cover the granule (spacecraft ephemeris or attitude, Sun ephemeris, or the
-        azimuth CK in production mode).
+        azimuth CK in production mode); or, with ``event_window``, if no frame lies in the window
+        or the event's frames repeat a ``camera_time``.
     RuntimeError
         If the curryer spacecraft geometry query fails outright.
     FileNotFoundError
@@ -390,6 +632,8 @@ def process_l1a_to_l1b(
     # Output is a tuple of (images, metadata, integration time masks)
     # cam_dataset is already chunked in read_l1a_cam_data
     cam_dataset = read_l1a_cam_data(l1a_cam_data)
+    if event_window is not None:
+        cam_dataset = _select_event_frames(cam_dataset, event_window)
 
     calibrated_images = convert_dn_to_radiance(cam_dataset.image_data, cam_dataset.integration_mask)
     calibrated_images = calibrated_images.where(cam_dataset.valid_pixel_mask)
@@ -434,6 +678,7 @@ def write_data_product(
     output_path: str,
     *,
     compress_on_workers: bool,
+    product_definition: LiberaDataProductDefinition,
 ) -> LiberaDataProductFilename:
     """
     Takes a file named in the input manifest and generates the output nectdf4 file, with tags and correct output name
@@ -446,6 +691,9 @@ def write_data_product(
     compress_on_workers: bool
         Whether the Dask workers of the active ``dask.distributed`` Client compress the chunks of every
         Dask-backed three-dimensional data variable, which libera-utils then stores directly
+    product_definition: LiberaDataProductDefinition
+        The definition the product is written against: the L1B CAM definition for a daily run, or a
+        calibration event's CAL definition
 
     Returns
     -------
@@ -457,9 +705,6 @@ def write_data_product(
     ValueError
         If `compress_on_workers` is True and the dataset has no Dask-backed three-dimensional data variable.
     """
-    if not product_config_path.exists():
-        raise FileNotFoundError(f"Product definition file not found: {product_config_path}")
-
     worker_compressed_variables = ()
     if compress_on_workers:
         worker_compressed_variables = tuple(
@@ -475,7 +720,7 @@ def write_data_product(
     processed_data.attrs["algorithm_version"] = libera_cam_version()
 
     output_files = write_libera_data_product(
-        data_product_definition=product_config_path,
+        data_product_definition=product_definition,
         data=processed_data,
         output_path=output_path,
         time_variable="CAMERA_TIME",
