@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Metadata clean up:** Remove the WFOV_HEADER_PARSE_VALID from libera_cam as that field is never useful in L1A files
 - Write the not-yet-computed `Terrain_Corrected_*` fields as NaN instead of zeros.
+- Regenerate `wfov_pixel_vectors.npy` with the BAE grid scan's azimuth applied before elevation, `(sin az, cos az sin el, cos az cos el)`. The table had composed them the other way, `(cos el sin az, sin el, cos el cos az)`, which rotates each pixel about nadir: no error along the detector rows and columns, up to 8.5 degrees at 800 px from center and 19 degrees at 1000 px on the diagonals, from tens of kilometres at 50 degrees viewing zenith to about 1000 km near the limb. Off-axis angles are unchanged, and the table keeps its axis order.
 
 ### Removed
 
