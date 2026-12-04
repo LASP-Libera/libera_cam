@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-04
+
+### Fixed
+
+- Regenerate `wfov_pixel_vectors.npy` with the BAE grid scan's azimuth applied before elevation, `(sin az, cos az sin el, cos az cos el)`. The table had composed them the other way, `(cos el sin az, sin el, cos el cos az)`, which rotates each pixel about nadir: no error along the detector rows and columns, up to 8.5 degrees at 800 px from center and 19 degrees at 1000 px on the diagonals, from tens of kilometres at 50 degrees viewing zenith to about 1000 km near the limb. Off-axis angles are unchanged, and the table keeps its axis order (LIBSDC-967).
+
+## [0.4.0] - 2026-11-05
+
 ### Added
 
 - Populate the spacecraft-level geometry fields from `curryer.compute.geometry.GeometryData`, following the `libera_rad` implementation: `Subsatellite_Latitude`/`_Longitude`/`_Colatitude`, `Subsolar_Latitude`/`_Longitude`/`_Colatitude`, `Radius_of_Satellite_from_Center_of_Earth`, and the granule attribute `Earth_Sun_Distance_AU`, plus the new `Satellite_Position` and `Satellite_Velocity` (J2000, on `EUCLIDEAN_DIM`) and `Satellite_Attitude_Q0..Q3` (ECEF). One `JPSS4_SC` query serves production and `jpss_only` alike. A failed curryer SPICE query raises a parsed, user-facing `RuntimeError`, and a SPICE input these fields read (spacecraft ephemeris, attitude, Sun ephemeris) that covers no frame of the granule raises `ValueError`, through curryer's `require_coverage`.
