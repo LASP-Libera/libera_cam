@@ -10,8 +10,13 @@ import pytest
 import xarray as xr
 from libera_utils.constants import DataProductIdentifier
 from libera_utils.io.manifest import Manifest
+from libera_utils.io.product_definition import LiberaDataProductDefinition
+from libera_utils.l1a.nom_hk_trim import get_trimmed_nom_hk_product_definition
+from libera_utils.obsids import get_trimmed_obsid_spec
 
 from libera_cam import l1b
+from libera_cam.config import product_config_path
+from libera_cam.image_parsing.read_l1a_cam_data import read_l1a_cam_data
 from libera_cam.version import version as libera_cam_version
 
 WFOV_L1A_FILENAME = "LIBERA_L1A_WFOV-SCI-DECODED_V5-4-2_20280215T135304_20280215T142141_R20260121T133743000000.nc"
@@ -69,9 +74,16 @@ class TestL1b(unittest.TestCase):
         # Verification
         mock_manifest_cls.from_file.assert_called_with("input.json")
         mock_read.assert_called_with(mock_manifest)
-        mock_process.assert_called_with(mock_l1a_data, mock_dynamic_kernel_sources, use_geo=True, jpss_only_mode=False)
+        mock_process.assert_called_with(
+            mock_l1a_data, mock_dynamic_kernel_sources, use_geo=True, jpss_only_mode=False, event_window=None
+        )
         mock_package.assert_called_once_with(mock_processed_ds)
-        mock_write.assert_called_with(mock_package.return_value, "/tmp/dropbox", compress_on_workers=False)
+        mock_write.assert_called_with(
+            mock_package.return_value,
+            "/tmp/dropbox",
+            compress_on_workers=False,
+            product_definition=LiberaDataProductDefinition.from_yaml(product_config_path),
+        )
 
         # Verify input configuration is propagated to the output manifest
         mock_out_man.configuration.update.assert_called_once_with({})
@@ -291,11 +303,13 @@ class TestL1b(unittest.TestCase):
         mock_filenames = (MagicMock(), MagicMock())
         mock_write_libera.return_value = mock_filenames
 
-        result = l1b.write_data_product(mock_ds, "/tmp/out", compress_on_workers=False)
+        definition = MagicMock(spec=LiberaDataProductDefinition)
+        result = l1b.write_data_product(mock_ds, "/tmp/out", compress_on_workers=False, product_definition=definition)
 
         assert result == mock_filenames
         assert mock_ds.attrs["algorithm_version"] == libera_cam_version()
         mock_write_libera.assert_called_once()
+        assert mock_write_libera.call_args.kwargs["data_product_definition"] is definition
         assert mock_write_libera.call_args.kwargs["worker_compressed_variables"] == ()
 
     @patch("libera_cam.l1b.write_libera_data_product")
@@ -311,7 +325,12 @@ class TestL1b(unittest.TestCase):
             }
         )
 
-        l1b.write_data_product(dataset, "/tmp/out", compress_on_workers=True)
+        l1b.write_data_product(
+            dataset,
+            "/tmp/out",
+            compress_on_workers=True,
+            product_definition=MagicMock(spec=LiberaDataProductDefinition),
+        )
 
         assert mock_write_libera.call_args.kwargs["worker_compressed_variables"] == ("Radiance", "Latitude")
 
@@ -322,7 +341,12 @@ class TestL1b(unittest.TestCase):
         dataset = xr.Dataset({"Radiance": (dims, np.zeros((2, 4, 4), dtype=np.float32))})
 
         with pytest.raises(ValueError, match="no Dask-backed three-dimensional variable"):
-            l1b.write_data_product(dataset, "/tmp/out", compress_on_workers=True)
+            l1b.write_data_product(
+                dataset,
+                "/tmp/out",
+                compress_on_workers=True,
+                product_definition=MagicMock(spec=LiberaDataProductDefinition),
+            )
         mock_write_libera.assert_not_called()
 
 
@@ -497,3 +521,252 @@ class TestAlgorithmUseGeoConfiguration:
             mock_from_file.return_value = Mock(files=[], configuration={})
             with pytest.raises(ValueError, match="PROCESSING_PATH environment variable is not set"):
                 l1b.algorithm(argparse.Namespace(manifest="input.json"))
+
+
+CT_VIDEO_6MIN_TRIMMED = DataProductIdentifier.l1a_icie_nom_hk_ct_video_6min_trimmed
+CT_VIDEO_6MIN_STEP = "cal-combine-ct-video-6min"
+DITL_WFOV_FILENAME = "LIBERA_L1A_WFOV-SCI-DECODED_V5-10-6_20280212T034136_20280212T034141_R20260904T171104000000.nc"
+KERNEL_FILENAME = "LIBERA_SPICE_JPSS-CK_V5-4-2_20280212T000000_20280212T235959_R20260106T200637000000.bc"
+
+
+def _product_filename(level: str, product: DataProductIdentifier) -> str:
+    return f"LIBERA_{level}_{product.value}_V1-0-0_20280212T034140_20280212T034142_R20261201T183229803414.nc"
+
+
+TRIMMED_FILENAME = _product_filename("L1A", CT_VIDEO_6MIN_TRIMMED)
+
+
+def _ns(text: str) -> np.datetime64:
+    return np.datetime64(text, "ns")
+
+
+class TestCalibrationEventDispatch:
+    """The dispatch reads only filenames and configuration, so a bad manifest fails before any file opens."""
+
+    def test_daily_manifest_is_not_a_calibration_event(self):
+        manifest = Mock(files=[DITL_WFOV_FILENAME, KERNEL_FILENAME], configuration={})
+        assert l1b._calibration_event(manifest) is None
+
+    def test_daily_manifest_with_use_geo_false_skips_kernel_names(self):
+        """Kernels are not parsed, as read_all_input_data skips them under use_geo: false."""
+        manifest = Mock(files=[DITL_WFOV_FILENAME, "orbit.bc"], configuration={"use_geo": False})
+        assert l1b._calibration_event(manifest) is None
+
+    def test_camera_event_returns_its_obsid_and_files(self):
+        manifest = Mock(
+            files=[DITL_WFOV_FILENAME, KERNEL_FILENAME, TRIMMED_FILENAME],
+            configuration={"processing_step_id": CT_VIDEO_6MIN_STEP},
+        )
+        spec, trimmed_filename, wfov_filename = l1b._calibration_event(manifest)
+        assert spec == get_trimmed_obsid_spec(CT_VIDEO_6MIN_TRIMMED)
+        assert (trimmed_filename, wfov_filename) == (TRIMMED_FILENAME, DITL_WFOV_FILENAME)
+
+    @pytest.mark.parametrize(
+        ("files", "configuration", "error", "match"),
+        [
+            pytest.param(
+                [DITL_WFOV_FILENAME, TRIMMED_FILENAME],
+                {},
+                ValueError,
+                f"processing_step_id'\\] is None; .* runs on '{CT_VIDEO_6MIN_STEP}'",
+                id="step-missing",
+            ),
+            pytest.param(
+                [DITL_WFOV_FILENAME, TRIMMED_FILENAME],
+                {"processing_step_id": "cal-combine-ct-video-12min"},
+                ValueError,
+                f"is 'cal-combine-ct-video-12min'; .* runs on '{CT_VIDEO_6MIN_STEP}'",
+                id="step-wrong",
+            ),
+            pytest.param(
+                [DITL_WFOV_FILENAME],
+                {"processing_step_id": CT_VIDEO_6MIN_STEP},
+                ValueError,
+                "camera calibration step .* holds no TRIMMED NOM-HK product",
+                id="step-without-trimmed",
+            ),
+            pytest.param(
+                [
+                    DITL_WFOV_FILENAME,
+                    TRIMMED_FILENAME,
+                    _product_filename("L1A", DataProductIdentifier.l1a_icie_nom_hk_ct_video_12min_trimmed),
+                ],
+                {"processing_step_id": CT_VIDEO_6MIN_STEP},
+                ValueError,
+                "holds 2 calibration event products",
+                id="two-trimmed",
+            ),
+            pytest.param(
+                [DITL_WFOV_FILENAME, _product_filename("L1A", DataProductIdentifier.l1a_icie_nom_hk_gain_trimmed)],
+                {"processing_step_id": "cal-combine-gain"},
+                ValueError,
+                "libera_cam processes camera calibration events only",
+                id="radiometer-trimmed",
+            ),
+            pytest.param(
+                [DITL_WFOV_FILENAME, _product_filename("CAL", DataProductIdentifier.cal_ct_video_6min)],
+                {"processing_step_id": CT_VIDEO_6MIN_STEP},
+                KeyError,
+                "'cal_ct_video_6min' is not a TRIMMED ProductID",
+                id="cal-product",
+            ),
+            pytest.param(
+                [TRIMMED_FILENAME],
+                {"processing_step_id": CT_VIDEO_6MIN_STEP},
+                ValueError,
+                "exactly one WFOV-SCI-DECODED file; the manifest holds 0",
+                id="no-wfov",
+            ),
+            pytest.param(
+                [DITL_WFOV_FILENAME, DITL_WFOV_FILENAME.replace("R20260904", "R20260905"), TRIMMED_FILENAME],
+                {"processing_step_id": CT_VIDEO_6MIN_STEP},
+                ValueError,
+                "exactly one WFOV-SCI-DECODED file; the manifest holds 2",
+                id="two-wfov",
+            ),
+        ],
+    )
+    def test_bad_calibration_manifest_raises(self, files, configuration, error, match):
+        with pytest.raises(error, match=match):
+            l1b._calibration_event(Mock(files=files, configuration=configuration))
+
+    def test_algorithm_raises_before_reading_inputs(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PROCESSING_PATH", str(tmp_path))
+        with (
+            patch("libera_cam.l1b.Manifest.from_file") as mock_from_file,
+            patch("libera_cam.l1b.read_all_input_data") as mock_read,
+        ):
+            mock_from_file.return_value = Mock(
+                files=[DITL_WFOV_FILENAME, TRIMMED_FILENAME],
+                configuration={"processing_step_id": "cal-combine-ct-video-12min"},
+            )
+            with pytest.raises(ValueError, match="runs on"):
+                l1b.algorithm(argparse.Namespace(manifest="input.json"))
+        mock_read.assert_not_called()
+
+
+class TestEventWindow:
+    @staticmethod
+    def _trimmed(*times: str) -> xr.Dataset:
+        return xr.Dataset(coords={"PACKET_ICIE_TIME": ("PACKET", np.array(times, dtype="datetime64[ns]"))})
+
+    def test_window_is_the_full_precision_packet_time_range(self):
+        trimmed = self._trimmed("2028-02-12T03:41:40.123456", "2028-02-12T03:41:42.500000")
+        start, end = l1b._event_window(trimmed, DITL_WFOV_FILENAME)
+        assert (start, end) == (_ns("2028-02-12T03:41:40.123456"), _ns("2028-02-12T03:41:42.500000"))
+
+    @pytest.mark.parametrize(
+        "times",
+        [
+            ("2028-02-11T23:49:59", "2028-02-11T23:55:00"),
+            ("2028-02-12T23:55:00", "2028-02-13T00:10:01"),
+        ],
+        ids=["before-window", "past-window"],
+    )
+    def test_window_outside_the_files_day_window_raises(self, times):
+        with pytest.raises(ValueError, match="events spanning two daily files are not supported"):
+            l1b._event_window(self._trimmed(*times), DITL_WFOV_FILENAME)
+
+    def test_window_in_the_day_buffer_passes(self):
+        trimmed = self._trimmed("2028-02-12T23:55:00", "2028-02-13T00:10:00")
+        assert l1b._event_window(trimmed, DITL_WFOV_FILENAME)[1] == _ns("2028-02-13T00:10:00")
+
+
+class TestSelectEventFrames:
+    """DITL_3min holds three VIDEO frames: a pair at 03:41:36.049631 and one at 03:41:41.096458."""
+
+    @pytest.fixture
+    def cam_dataset(self, test_ditl_l1a_file_path):
+        return read_l1a_cam_data(xr.open_dataset(test_ditl_l1a_file_path))
+
+    def test_keeps_only_the_frames_in_the_window(self, cam_dataset):
+        event = l1b._select_event_frames(cam_dataset, (_ns("2028-02-12T03:41:40"), _ns("2028-02-12T03:41:42")))
+        np.testing.assert_array_equal(event["camera_time"].values, [_ns("2028-02-12T03:41:41.096458")])
+        np.testing.assert_array_equal(event["l1a_row"].values, [2])
+        assert event["l1a_row"].attrs == cam_dataset["l1a_row"].attrs
+
+    def test_window_edges_are_inclusive(self, cam_dataset):
+        frame_time = _ns("2028-02-12T03:41:41.096458")
+        event = l1b._select_event_frames(cam_dataset, (frame_time, frame_time))
+        assert event.sizes["camera_time"] == 1
+
+    def test_no_frame_in_the_window_raises(self, cam_dataset):
+        with pytest.raises(
+            ValueError, match="No camera frame has CAMERA_TIME in the calibration event window 2028-02-12T03:41:37"
+        ):
+            l1b._select_event_frames(cam_dataset, (_ns("2028-02-12T03:41:37"), _ns("2028-02-12T03:41:40")))
+
+    def test_no_frames_at_all_raises(self):
+        with pytest.raises(ValueError, match="0 frames in the WFOV-SCI-DECODED file"):
+            l1b._select_event_frames(xr.Dataset(), (_ns("2028-02-12T03:41:37"), _ns("2028-02-12T03:41:40")))
+
+    def test_repeated_camera_time_raises(self, cam_dataset):
+        with pytest.raises(ValueError, match="repeat CAMERA_TIME \\['2028-02-12T03:41:36.049631000'\\]"):
+            l1b._select_event_frames(cam_dataset, (_ns("2028-02-12T03:41:35"), _ns("2028-02-12T03:41:42")))
+
+    def test_process_l1a_to_l1b_applies_the_window(self, test_ditl_l1a_file_path):
+        all_input = {DITL_WFOV_FILENAME: xr.open_dataset(test_ditl_l1a_file_path)}
+        window = (_ns("2028-02-12T03:41:40"), _ns("2028-02-12T03:41:42"))
+        result = l1b.process_l1a_to_l1b(all_input, [], use_geo=False, event_window=window)
+        np.testing.assert_array_equal(result["camera_time"].values, [_ns("2028-02-12T03:41:41.096458")])
+
+
+class TestCalibrationEventProductDefinition:
+    def test_definition_is_the_union_under_the_cal_product(self):
+        spec = get_trimmed_obsid_spec(CT_VIDEO_6MIN_TRIMMED)
+        definition = l1b._calibration_event_product_definition(spec)
+        cam = LiberaDataProductDefinition.from_yaml(product_config_path)
+        nom_hk = get_trimmed_nom_hk_product_definition(CT_VIDEO_6MIN_TRIMMED)
+
+        assert definition.attributes["ProductID"] == spec.cal_product.value
+        assert set(definition.coordinates) == set(cam.coordinates) | set(nom_hk.coordinates)
+        assert set(definition.variables) == set(cam.variables) | set(nom_hk.variables)
+        assert "input_files" in definition.dynamic_attributes
+        assert "Geolocation_Mode" in definition.attributes
+
+    def test_shared_name_raises(self):
+        spec = get_trimmed_obsid_spec(CT_VIDEO_6MIN_TRIMMED)
+        nom_hk = get_trimmed_nom_hk_product_definition(CT_VIDEO_6MIN_TRIMMED)
+        cam = LiberaDataProductDefinition.from_yaml(product_config_path)
+        clashing = nom_hk.model_copy(update={"variables": {**nom_hk.variables, "Radiance": cam.variables["Radiance"]}})
+        with (
+            patch("libera_cam.l1b.get_trimmed_nom_hk_product_definition", return_value=clashing),
+            pytest.raises(ValueError, match="share names: \\['Radiance'\\]"),
+        ):
+            l1b._calibration_event_product_definition(spec)
+
+
+def test_video_event_writes_nothing(generate_input_manifest, make_trimmed_nom_hk, tmp_path, monkeypatch):
+    """A VIDEO-mode event raises on its repeated CAMERA_TIME before anything is written."""
+    trimmed = make_trimmed_nom_hk(CT_VIDEO_6MIN_TRIMMED, ["2028-02-12T03:41:35", "2028-02-12T03:41:42"])
+    manifest_path = generate_input_manifest(
+        {"use_geo": False, "processing_step_id": CT_VIDEO_6MIN_STEP}, extra_files=[trimmed]
+    )
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    monkeypatch.setenv("PROCESSING_PATH", str(output_dir))
+    with pytest.raises(ValueError, match="repeat CAMERA_TIME"):
+        l1b.algorithm(argparse.Namespace(manifest=str(manifest_path)))
+    assert not list(output_dir.glob("*.nc"))
+
+
+def test_calibration_event_writes_the_cal_product(generate_input_manifest, make_trimmed_nom_hk, tmp_path, monkeypatch):
+    """An event writes its frames under the CAL product, with the TRIMMED variables and every input named."""
+    trimmed = make_trimmed_nom_hk(CT_VIDEO_6MIN_TRIMMED, ["2028-02-12T03:41:40", "2028-02-12T03:41:42"])
+    manifest_path = generate_input_manifest(
+        {"use_geo": False, "processing_step_id": CT_VIDEO_6MIN_STEP}, extra_files=[trimmed]
+    )
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    monkeypatch.setenv("PROCESSING_PATH", str(output_dir))
+    output_manifest = Manifest.from_file(l1b.algorithm(argparse.Namespace(manifest=str(manifest_path))))
+
+    (product_path,) = [file for file in output_manifest.files if Path(file).suffix == ".nc"]
+    with xr.open_dataset(product_path) as product, xr.open_dataset(trimmed) as trimmed_dataset:
+        assert product.attrs["ProductID"] == "CT-VIDEO-6MIN"
+        np.testing.assert_array_equal(product["CAMERA_TIME"].values, [_ns("2028-02-12T03:41:41.096458")])
+        for name in trimmed_dataset.variables:
+            assert product[name].dtype == trimmed_dataset[name].dtype, name
+            np.testing.assert_array_equal(product[name].values, trimmed_dataset[name].values, err_msg=name)
+        assert len(product.attrs["input_files"]) == 5
+        assert trimmed.name in product.attrs["input_files"]

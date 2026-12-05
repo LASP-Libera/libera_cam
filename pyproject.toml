@@ -39,8 +39,8 @@ classifiers = [
 # These are the dependencies used in the package metadata when building the project
 dependencies = [
     "cloudpathlib[s3]>=0.14.0,<1.0",
-    "libera-utils >=5.17.0,<6.0.0",
-    "lasp-curryer>=0.5.3,<1.0",
+    "libera-utils >=5.28.0,<6.0.0",
+    "lasp-curryer>=0.5.8,<1.0",
     "pyyaml>=6.0.2,<7",
     "matplotlib>=3.10.1",
     "pyjpegls>=1.5.1", # Needed for decompressing JPEG-LS images

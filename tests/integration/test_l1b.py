@@ -8,6 +8,8 @@ import h5py
 import numpy as np
 import pytest
 import xarray as xr
+from libera_utils.constants import DataProductIdentifier
+from libera_utils.io.filenaming import LiberaDataProductFilename
 from libera_utils.io.manifest import Manifest, ManifestType
 
 from libera_cam.l1b import algorithm
@@ -146,6 +148,34 @@ def test_per_pixel_geometry_is_computed_for_every_kept_pixel(l1b_product_dataset
         assert np.array_equal(np.isfinite(l1b_product_dataset[name].to_numpy()), on_earth), name
 
 
+@pytest.fixture
+def calibration_event_product_path(generate_input_manifest, make_trimmed_nom_hk, tmp_path, monkeypatch):
+    """Run a CT-VIDEO-6MIN event whose window holds only the third DITL frame, 03:41:41.096458."""
+    trimmed = make_trimmed_nom_hk(
+        DataProductIdentifier.l1a_icie_nom_hk_ct_video_6min_trimmed,
+        ["2028-02-12T03:41:40.123456", "2028-02-12T03:41:42.5"],
+    )
+    manifest_path = generate_input_manifest({"processing_step_id": "cal-combine-ct-video-6min"}, extra_files=[trimmed])
+    return _write_product(manifest_path, tmp_path / "calibration_event", monkeypatch)
+
+
+def test_calibration_event_matches_the_daily_product_at_its_frame(calibration_event_product_path, l1b_product_dataset):
+    """The event product holds the daily product's third frame, bit for bit, under the CAL product."""
+    filename = LiberaDataProductFilename.from_file_path(calibration_event_product_path)
+    assert filename.data_product_id is DataProductIdentifier.cal_ct_video_6min
+    assert filename.filename_parts.utc_start.strftime("%Y%m%dT%H%M%S") == "20280212T034141"
+    assert filename.filename_parts.utc_end.strftime("%Y%m%dT%H%M%S") == "20280212T034141"
+
+    daily_frame = l1b_product_dataset.isel(CAMERA_TIME=[2])
+    assert daily_frame["CAMERA_TIME"].values[0] == np.datetime64("2028-02-12T03:41:41.096458", "ns")
+    with xr.open_dataset(calibration_event_product_path) as event:
+        assert event.attrs["ProductID"] == "CT-VIDEO-6MIN"
+        np.testing.assert_array_equal(event["CAMERA_TIME"].values, daily_frame["CAMERA_TIME"].values)
+        for name in ("Radiance", "Latitude", "Longitude", "Solar_Zenith_Surface", "Viewing_Zenith_Surface"):
+            np.testing.assert_array_equal(event[name].values, daily_frame[name].values, err_msg=name)
+        assert np.isfinite(event["Latitude"].values).any()
+
+
 def _write_product(manifest_path: Path, output_dir: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     """Run the L1B algorithm into ``output_dir`` and return the written NetCDF path."""
     output_dir.mkdir()
@@ -161,14 +191,29 @@ def _dataset_names(h5file: h5py.File) -> list[str]:
     return sorted(names)
 
 
-@pytest.mark.parametrize("configuration", [{}, {"use_geo": False}], ids=["use_geo", "no_geo"])
-def test_distributed_product_matches_synchronous(generate_input_manifest, monkeypatch, tmp_path, caplog, configuration):
+@pytest.mark.parametrize(
+    ("configuration", "calibration_event"),
+    [({}, False), ({"use_geo": False}, False), ({"processing_step_id": "cal-combine-ct-video-6min"}, True)],
+    ids=["use_geo", "no_geo", "calibration_event"],
+)
+def test_distributed_product_matches_synchronous(
+    generate_input_manifest, make_trimmed_nom_hk, monkeypatch, tmp_path, caplog, configuration, calibration_event
+):
     """The worker-compressed write under distributed stores the same bits, chunks and filters as synchronous.
 
     Under distributed the workers shuffle and deflate every Dask-backed 3-D variable's chunks and the
-    client stores them with ``write_direct_chunk``; under synchronous HDF5 compresses as it writes.
+    client stores them with ``write_direct_chunk``; under synchronous HDF5 compresses as it writes. The
+    calibration event case adds the TRIMMED NOM-HK variables, byte strings included, to the product.
     """
-    manifest_path = generate_input_manifest(configuration)
+    extra_files = []
+    if calibration_event:
+        extra_files.append(
+            make_trimmed_nom_hk(
+                DataProductIdentifier.l1a_icie_nom_hk_ct_video_6min_trimmed,
+                ["2028-02-12T03:41:40.123456", "2028-02-12T03:41:42.5"],
+            )
+        )
+    manifest_path = generate_input_manifest(configuration, extra_files=extra_files)
     synchronous_path = _write_product(manifest_path, tmp_path / "synchronous", monkeypatch)
 
     monkeypatch.setenv("DASK_SCHEDULER", "distributed")
@@ -187,5 +232,8 @@ def test_distributed_product_matches_synchronous(generate_input_manifest, monkey
             assert [getattr(got, key) for key in layout] == [getattr(want, key) for key in layout], name
             assert np.asarray(got.fillvalue).tobytes() == np.asarray(want.fillvalue).tobytes(), name
             want_values, got_values = np.asarray(want[()]), np.asarray(got[()])
+            if want_values.dtype.kind == "S":
+                np.testing.assert_array_equal(got_values, want_values, err_msg=name)
+                continue
             bits = f"u{want_values.dtype.itemsize}"
             np.testing.assert_array_equal(got_values.view(bits), want_values.view(bits), err_msg=name)

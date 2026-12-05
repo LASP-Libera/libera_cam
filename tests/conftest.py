@@ -1,6 +1,8 @@
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 pytest_plugins = ["tests.plugins.aws_fixtures"]
@@ -26,8 +28,9 @@ def test_data_path():
 def generate_input_manifest(tmp_path, test_data_path):
     """Build and write an input manifest from DITL test data.
 
-    Returns a callable: ``generate_input_manifest(configuration={})`` writes a
-    manifest with the given ``configuration`` dict and returns its path.
+    Returns a callable: ``generate_input_manifest(configuration={}, extra_files=())`` writes a
+    manifest of the DITL files plus ``extra_files`` with the given ``configuration`` dict and
+    returns its path.
     """
     from libera_utils.io.manifest import Manifest, ManifestType
 
@@ -40,13 +43,13 @@ def generate_input_manifest(tmp_path, test_data_path):
         ditl_data_path / "LIBERA_SPICE_JPSS-SPK_V5-4-2_20280212T000000_20280212T235959_R20260106T200633000000.bsp",
     )
 
-    def _build(configuration: dict | None = None):
+    def _build(configuration: dict | None = None, extra_files: Sequence[Path] = ()):
         input_manifest = Manifest(
             manifest_type=ManifestType.INPUT,
             files=[],
             configuration=dict(configuration) if configuration is not None else {},
         )
-        input_manifest.add_files(*filenames)
+        input_manifest.add_files(*filenames, *extra_files)
         return input_manifest.write(tmp_path)
 
     return _build
@@ -82,3 +85,43 @@ def make_extended_l1a(test_ditl_l1a_file_path):
 def local_data_path():
     """Returns the Path to the calibration_data directory"""
     return Path(sys.modules[__name__.split(".")[0]].__file__).parent.parent / "libera_cam" / "ground_calibration_data"
+
+
+@pytest.fixture
+def make_trimmed_nom_hk(tmp_path):
+    """Return a callable that writes a synthetic TRIMMED NOM-HK file.
+
+    Usage: ``make_trimmed_nom_hk(trimmed_product, packet_times)`` writes a file on the NOM-HK L1A
+    definition with ``ProductID`` ``trimmed_product``, one packet per ``PACKET_ICIE_TIME`` in
+    ``packet_times`` (datetime64), and returns its path. Every other variable is filled with 1, or
+    ``b"A"`` for byte strings.
+    """
+    from libera_utils.io.netcdf import write_libera_data_product
+    from libera_utils.l1a.nom_hk_trim import get_trimmed_nom_hk_product_definition
+
+    output_dir = tmp_path / "trimmed"
+    output_dir.mkdir()
+
+    def _build(trimmed_product, packet_times) -> Path:
+        definition = get_trimmed_nom_hk_product_definition(trimmed_product)
+        packet_times = np.asarray(packet_times, dtype="datetime64[ns]")
+        data = {"PACKET_ICIE_TIME": packet_times}
+        for name, variable in {**definition.coordinates, **definition.variables}.items():
+            if name == "PACKET_ICIE_TIME":
+                continue
+            # NOM-HK dimensions are PACKET and fixed-length ARRAY_<n>
+            shape = tuple(
+                packet_times.size if dim == "PACKET" else int(dim.split("_")[1]) for dim in variable.dimensions
+            )
+            dtype = np.dtype(variable.dtype)
+            data[name] = np.full(shape, b"A" if dtype.kind == "S" else 1, dtype=dtype)
+        filename = write_libera_data_product(
+            definition,
+            data,
+            output_dir,
+            time_variable="PACKET_ICIE_TIME",
+            dynamic_product_attributes={"algorithm_version": "1.0.0", "input_files": ["nom_hk.nc"]},
+        )
+        return Path(filename.path)
+
+    return _build
