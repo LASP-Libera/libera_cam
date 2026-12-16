@@ -15,6 +15,7 @@ from dask.utils import key_split
 
 from libera_cam import geolocation
 from libera_cam.config import product_config_path
+from libera_cam.constants import GROUND_CAL_PIXEL_MAPPING
 from libera_cam.geolocation import (
     _AZIMUTH_FIELDS,
     _FIELD_VARIABLES,
@@ -40,6 +41,29 @@ from libera_cam.geolocation import (
 def mock_kernel_manager():
     km = MagicMock()
     return km
+
+
+# --- Ground-calibration pixel vectors ---
+
+
+@pytest.mark.parametrize(
+    ("row", "column", "direction", "tolerance_deg"),
+    [
+        # Theodolite crosshairs imaged by the camera, OAV3 report (LASP 189234) Table 2, STAND frame.
+        # The tolerance covers the camera mount, which the frame kernel carries as identity.
+        pytest.param(1437, 1024, (0.340432, -0.002431, 0.940269), 0.25, id="oav3-plus-x"),
+        pytest.param(1035, 221, (0.012000, -0.675133, 0.737615), 0.25, id="oav3-minus-y"),
+        # BAE grid-scan points, (-cos az sin el, -sin az, cos az cos el). These tell a transposed
+        # table from a correct one, which differ by less than the OAV3 tolerance.
+        pytest.param(1181, 1970, (0.132223, 0.809017, 0.572724), 0.05, id="bae-az-54-el-13"),
+        pytest.param(1970, 982, (0.808536, -0.034899, 0.587413), 0.05, id="bae-az+2-el-54"),
+    ],
+)
+def test_pixel_vectors_match_ground_measured_directions(row, column, direction, tolerance_deg):
+    """The bundled table, indexed (row, column) as the pipeline reads it, points where ground tests measured."""
+    vector = np.load(GROUND_CAL_PIXEL_MAPPING, mmap_mode="r")[row, column].astype(np.float64)
+    separation = np.degrees(np.arctan2(np.linalg.norm(np.cross(vector, direction)), np.dot(vector, direction)))
+    assert separation < tolerance_deg
 
 
 # --- Per-frame geometry: geolocate_frame (curryer mocked) ---

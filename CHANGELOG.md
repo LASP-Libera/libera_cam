@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Store `wfov_pixel_vectors.npy` as `(row, column, 3)` in instrument axes, as `geolocate_frame` reads it. The table was indexed `(column, row)` in the BAE grid scan's axes, whose angles have the opposite sign, so every pixel was geolocated rotated 180 degrees about nadir, about 600 km from its true location at 20 degrees off nadir. The table now agrees with the theodolite directions of the OAV3 ground test (LASP 189234) to 0.2 degrees, and with the BAE scan to 0.07 degrees. `Latitude`, `Longitude` and every surface angle in earlier CAM L1B products are affected.
+
 ## [0.4.1] - 2026-12-04
 
 ### Fixed

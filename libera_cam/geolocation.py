@@ -560,9 +560,9 @@ def geolocate_frame(
         Look vectors in that frame, shape ``(Y * X, 3)``, in row-major order of ``frame_shape``:
         the processing layout ``(y, x)`` of ``image_data`` that packaging transposes to the
         product's ``(CAMERA_PIXEL_COUNT_X, CAMERA_PIXEL_COUNT_Y)``. The bundled
-        ``wfov_pixel_vectors.npy`` is stored ``(2048, 2048, 3)`` and read in this order; that
-        its first axis is the image row is an assumption of the ground-calibration file, not
-        something this function can check.
+        ``wfov_pixel_vectors.npy`` is stored ``(row, column, 3)`` in this order, in instrument
+        axes: row increases toward +X and column toward +Y, as measured in the OAV3 ground test
+        (LASP 189234).
     frame_shape : tuple[int, int], optional
         ``(Y, X)`` of the frame. Default is the WFOV detector.
     pixel_mask : np.ndarray or None, optional
